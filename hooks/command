@@ -194,9 +194,9 @@ fi
 
 echo "--- :kubernetes: Starting Kubernetes Job"
 
-# When always-pull is true and the image is on a Nexus host, the step runs the
-# image by digest with IfNotPresent. If the resolution fails, the step keeps the
-# tag. See lib/resolve-image.sh.
+# When always-pull is true and the image is on a Nexus host or ghcr.io, the
+# step runs the image by digest with IfNotPresent. If the resolution fails, the
+# step keeps the tag. See lib/resolve-image.sh.
 apply_step_image_resolution
 
 export patchFunc=${BUILDKITE_PLUGIN_K8S_PATCH:-"function(f) f"}

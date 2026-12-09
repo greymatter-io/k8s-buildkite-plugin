@@ -7,8 +7,11 @@
 # Each test runs in its own subshell. Most tests put stub timeout, curl,
 # kubectl, and buildkite-agent scripts first on PATH. The stubs record their
 # arguments and stdin to files in STUB_DIR and print the output that the
-# STUB_* variables select. The script prints PASS or FAIL for each test and
-# exits 1 when a test fails.
+# STUB_* variables select. The curl stub also records the arguments and stdin
+# of call <n> in curl.<n>.args and curl.<n>.stdin. It answers a request to the
+# GHCR token endpoint from the STUB_TOKEN_* variables and any other request
+# from the STUB_CURL_* variables. The script prints PASS or FAIL for each test
+# and exits 1 when a test fails.
 
 set -uo pipefail
 
@@ -24,11 +27,20 @@ hex64() {
   printf '%s' "$out"
 }
 
-# The pull secret holds one Basic credential for three Nexus hosts.
+# The pull secret holds one Basic credential for three Nexus hosts and another
+# Basic credential for ghcr.io. nexus_secret_b64 has no ghcr.io entry.
 registry_password="s3cret-pass"
 auth_value="$(printf '%s' "ci-user:${registry_password}" | base64 | tr -d '\n')"
-secret_json="{\"auths\":{\"base-oci.download.greymatter.io\":{\"auth\":\"${auth_value}\"},\"pipeline-oci.download.greymatter.io\":{\"auth\":\"${auth_value}\"},\"download.greymatter.io:8446\":{\"auth\":\"${auth_value}\"}}}"
+ghcr_password="ghcr-read-token"
+ghcr_auth_value="$(printf '%s' "ghcr-user:${ghcr_password}" | base64 | tr -d '\n')"
+nexus_auths="\"base-oci.download.greymatter.io\":{\"auth\":\"${auth_value}\"},\"pipeline-oci.download.greymatter.io\":{\"auth\":\"${auth_value}\"},\"download.greymatter.io:8446\":{\"auth\":\"${auth_value}\"}"
+secret_json="{\"auths\":{${nexus_auths},\"ghcr.io\":{\"auth\":\"${ghcr_auth_value}\"}}}"
 secret_b64="$(printf '%s' "$secret_json" | base64 | tr -d '\n')"
+nexus_secret_b64="$(printf '%s' "{\"auths\":{${nexus_auths}}}" | base64 | tr -d '\n')"
+
+# The token that the GHCR token endpoint stub returns. It uses every
+# punctuation character of the b64token grammar.
+ghcr_token="djE6Z3JleW1hdHRlci1pby9idWlsZGVy.x_y~z+a/b-c=="
 
 builder_ref="base-oci.download.greymatter.io/builder:safelogic"
 builder_key="k8s-image-digest-a384a041a5e1075f825a4ac41df9ae2d"
@@ -36,6 +48,12 @@ proxy_ref="pipeline-oci.download.greymatter.io/proxy-build-ci"
 proxy_key="k8s-image-digest-0da8ed72608891926af34e8c6aa66a99"
 port_ref="download.greymatter.io:8446/team/app:1.2.3-rc.1"
 port_key="k8s-image-digest-e2d29b892d511d4af991f85786e71b97"
+ghcr_ref="ghcr.io/greymatter-io/builder:safelogic"
+ghcr_key="k8s-image-digest-04e3be6c47c29c18e4896b862913aeda"
+ghcr_nested_ref="ghcr.io/greymatter-io/ci/builder"
+ghcr_nested_key="k8s-image-digest-133b4c74d348df658aa4569586f23f90"
+ghcr_token_request="https://ghcr.io/token?service=ghcr.io&scope=repository:greymatter-io/builder:pull"
+manifest_accept="Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
 digest_1="sha256:$(hex64 1)"
 digest_2="sha256:$(hex64 2)"
 digest_3="sha256:$(hex64 3)"
@@ -65,6 +83,15 @@ expect_contains() {
 expect_line() {
   if ! grep -qxF -- "$2" "$3" 2>/dev/null; then
     printf '    %s: line %q not found in %s\n' "$1" "$2" "${3##*/}"
+    fails=$((fails + 1))
+  fi
+}
+
+# expect_no_line <description> <line> <file> checks that <file> has no line
+# equal to <line>. A missing file passes.
+expect_no_line() {
+  if grep -qxF -- "$2" "$3" 2>/dev/null; then
+    printf '    %s: line %q found in %s\n' "$1" "$2" "${3##*/}"
     fails=$((fails + 1))
   fi
 }
@@ -133,11 +160,43 @@ shift
 exec "$@"
 EOF
 
+  # A request to the GHCR token endpoint prints STUB_TOKEN_BODY and then the -w
+  # format, with %{http_code} replaced by STUB_TOKEN_STATUS and its backslash
+  # escapes expanded, as curl does.
   cat >"${STUB_DIR}/bin/curl" <<'EOF'
 #!/bin/bash
-printf '%s\n' "$@" >>"${STUB_DIR}/curl.args"
-cat >>"${STUB_DIR}/curl.stdin"
 echo call >>"${STUB_DIR}/curl.calls"
+n=0
+while IFS= read -r _; do
+  n=$((n + 1))
+done <"${STUB_DIR}/curl.calls"
+printf '%s\n' "$@" >"${STUB_DIR}/curl.${n}.args"
+cat "${STUB_DIR}/curl.${n}.args" >>"${STUB_DIR}/curl.args"
+cat >"${STUB_DIR}/curl.${n}.stdin"
+cat "${STUB_DIR}/curl.${n}.stdin" >>"${STUB_DIR}/curl.stdin"
+
+token_request="" write_out="" prev=""
+for arg in "$@"; do
+  if [[ "$arg" == "https://ghcr.io/token?"* ]]; then
+    token_request=1
+  fi
+  if [[ "$prev" == "-w" ]]; then
+    write_out="$arg"
+  fi
+  prev="$arg"
+done
+
+if [[ -n "$token_request" ]]; then
+  if [[ -n "${STUB_TOKEN_CURL_EXIT:-}" ]]; then
+    echo "curl: (${STUB_TOKEN_CURL_EXIT}) stub failure" >&2
+    exit "${STUB_TOKEN_CURL_EXIT}"
+  fi
+  code_variable='%{http_code}'
+  printf '%s' "${STUB_TOKEN_BODY:-}"
+  printf '%b' "${write_out//"$code_variable"/${STUB_TOKEN_STATUS:-200}}"
+  exit 0
+fi
+
 if [[ -n "${STUB_CURL_EXIT:-}" ]]; then
   echo "curl: (${STUB_CURL_EXIT}) stub failure" >&2
   exit "${STUB_CURL_EXIT}"
@@ -175,13 +234,16 @@ EOF
 }
 
 # reset_stubs removes the stub records and sets the default stub behavior: a
-# meta-data miss, the pull secret, and a 200 manifest response.
+# meta-data miss, the pull secret, a 200 token response with ghcr_token, and a
+# 200 manifest response.
 reset_stubs() {
   rm -f "${STUB_DIR}"/*.args "${STUB_DIR}"/*.stdin "${STUB_DIR}"/*.calls "${STUB_DIR}"/*.err
-  unset STUB_CURL_EXIT STUB_KUBECTL_EXIT STUB_GET_OUTPUT STUB_GET_EXIT STUB_SET_EXIT
+  unset STUB_CURL_EXIT STUB_KUBECTL_EXIT STUB_GET_OUTPUT STUB_GET_EXIT STUB_SET_EXIT STUB_TOKEN_CURL_EXIT
   unset BUILDKITE_PLUGIN_K8S_IMAGE_RESOLVE_TIMEOUT_SEC
   export STUB_EXISTS_EXIT=100
   export STUB_KUBECTL_OUTPUT="$secret_b64"
+  export STUB_TOKEN_STATUS=200
+  export STUB_TOKEN_BODY="{\"token\":\"${ghcr_token}\",\"expires_in\":300}"
   export STUB_CURL_RESPONSE="$ok_response"
 }
 
@@ -192,9 +254,29 @@ test_nexus_host() {
     is_nexus_host "$host"
     expect_eq "is_nexus_host ${host}" 0 "$?"
   done
-  for host in quay.io download.greymatter.io.evil.com docker.io xdownload.greymatter.io ""; do
+  for host in quay.io download.greymatter.io.evil.com docker.io xdownload.greymatter.io ghcr.io ""; do
     is_nexus_host "$host"
     expect_eq "is_nexus_host ${host}" 1 "$?"
+  done
+  ((fails == 0))
+}
+
+test_ghcr_host() {
+  local host
+  is_ghcr_host ghcr.io
+  expect_eq "is_ghcr_host ghcr.io" 0 "$?"
+  for host in ghcr.io:443 ghcr.io.evil.com xghcr.io pkg.ghcr.io GHCR.IO base-oci.download.greymatter.io ""; do
+    is_ghcr_host "$host"
+    expect_eq "is_ghcr_host ${host}" 1 "$?"
+  done
+
+  for host in ghcr.io base-oci.download.greymatter.io download.greymatter.io:8446; do
+    is_resolution_host "$host"
+    expect_eq "is_resolution_host ${host}" 0 "$?"
+  done
+  for host in quay.io docker.io ghcr.io:443 ghcr.io.evil.com ""; do
+    is_resolution_host "$host"
+    expect_eq "is_resolution_host ${host}" 1 "$?"
   done
   ((fails == 0))
 }
@@ -226,6 +308,8 @@ test_split() {
 test_metadata_key() {
   expect_eq "key for ${builder_ref}" "$builder_key" "$(metadata_key_for "$builder_ref")"
   expect_eq "key for ${proxy_ref}" "$proxy_key" "$(metadata_key_for "$proxy_ref")"
+  expect_eq "key for ${ghcr_ref}" "$ghcr_key" "$(metadata_key_for "$ghcr_ref")"
+  expect_eq "key for ${ghcr_nested_ref}" "$ghcr_nested_key" "$(metadata_key_for "$ghcr_nested_ref")"
   ((fails == 0))
 }
 
@@ -283,12 +367,16 @@ test_resolves_and_stores() {
   expect_line "kubectl time limit" "10" "${STUB_DIR}/timeout.args"
   expect_line "config on stdin" "-" "${STUB_DIR}/curl.args"
   expect_line "manifest URL" "https://base-oci.download.greymatter.io/v2/builder/manifests/safelogic" "${STUB_DIR}/curl.args"
-  expect_contains "index media type" "application/vnd.oci.image.index.v1+json" "${STUB_DIR}/curl.args"
+  expect_line "Accept header" "$manifest_accept" "${STUB_DIR}/curl.args"
   expect_contains "Basic credential on stdin" "Authorization: Basic ${auth_value}" "${STUB_DIR}/curl.stdin"
   expect_line "pull secret" "nexus-agent-pull-secret" "${STUB_DIR}/kubectl.args"
   expect_line "resolved log line" "Step image ${builder_ref} resolved to ${digest_1}" "${STUB_DIR}/resolve.err"
   expect_eq "warnings" 0 "$(warning_count "${STUB_DIR}/resolve.err")"
   expect_eq "manifest requests" 1 "$(line_count "${STUB_DIR}/curl.calls")"
+  # A Nexus host gets no token request and no Bearer token.
+  expect_not_contains "no token request" "https://ghcr.io/token" "${STUB_DIR}/curl.args"
+  expect_not_contains "no Bearer token" "Bearer" "${STUB_DIR}/curl.stdin"
+  expect_not_contains "no GHCR credential" "$ghcr_auth_value" "${STUB_DIR}/curl.stdin"
 
   # resolve_step_image accepts an HTTP/2 response with a lowercase header name
   # and an image with no tag.
@@ -322,6 +410,80 @@ test_resolves_and_stores() {
   ((fails == 0))
 }
 
+# For ghcr.io, resolve_step_image sends a token request with the Basic
+# credential of the ghcr.io entry, then a manifest HEAD request with the Bearer
+# token, and stores the digest.
+test_ghcr_resolves_and_stores() {
+  setup_stubs
+  local out rc
+
+  out="$(resolve_step_image "$ghcr_ref" 2>"${STUB_DIR}/resolve.err")"
+  rc=$?
+  expect_eq "rc" 0 "$rc"
+  expect_eq "output" "ghcr.io/greymatter-io/builder@${digest_1}" "$out"
+  expect_eq "curl calls" 2 "$(line_count "${STUB_DIR}/curl.calls")"
+  expect_line "pull secret" "nexus-agent-pull-secret" "${STUB_DIR}/kubectl.args"
+  expect_line "kubectl time limit" "10" "${STUB_DIR}/timeout.args"
+  expect_metadata "buildkite-agent calls" "meta-data exists ${ghcr_key}" "meta-data set ${ghcr_key} ${digest_1}"
+  expect_line "resolved log line" "Step image ${ghcr_ref} resolved to ${digest_1}" "${STUB_DIR}/resolve.err"
+  expect_eq "warnings" 0 "$(warning_count "${STUB_DIR}/resolve.err")"
+
+  # Call 1 is the token request: a GET with the service and scope parameters,
+  # the time limit, and the Basic credential of the ghcr.io entry on stdin.
+  expect_line "token: URL" "$ghcr_token_request" "${STUB_DIR}/curl.1.args"
+  expect_no_line "token: GET, not HEAD" "-I" "${STUB_DIR}/curl.1.args"
+  expect_line "token: time limit" "--max-time" "${STUB_DIR}/curl.1.args"
+  expect_line "token: time limit value" "10" "${STUB_DIR}/curl.1.args"
+  expect_line "token: config on stdin" "-" "${STUB_DIR}/curl.1.args"
+  expect_line "token: Basic credential on stdin" \
+    "header = \"Authorization: Basic ${ghcr_auth_value}\"" "${STUB_DIR}/curl.1.stdin"
+  expect_not_contains "token: no Bearer token" "Bearer" "${STUB_DIR}/curl.1.stdin"
+
+  # Call 2 is the manifest HEAD request with the Bearer token on stdin and the
+  # Accept header of the Nexus path.
+  expect_line "HEAD: request" "-I" "${STUB_DIR}/curl.2.args"
+  expect_line "HEAD: manifest URL" "https://ghcr.io/v2/greymatter-io/builder/manifests/safelogic" \
+    "${STUB_DIR}/curl.2.args"
+  expect_line "HEAD: Accept header" "$manifest_accept" "${STUB_DIR}/curl.2.args"
+  expect_line "HEAD: time limit value" "10" "${STUB_DIR}/curl.2.args"
+  expect_line "HEAD: config on stdin" "-" "${STUB_DIR}/curl.2.args"
+  expect_line "HEAD: Bearer token on stdin" \
+    "header = \"Authorization: Bearer ${ghcr_token}\"" "${STUB_DIR}/curl.2.stdin"
+  expect_not_contains "HEAD: no Basic credential" "Basic" "${STUB_DIR}/curl.2.stdin"
+
+  # No credential is on a curl command line.
+  expect_not_contains "GHCR credential in curl arguments" "$ghcr_auth_value" "${STUB_DIR}/curl.args"
+  expect_not_contains "token in curl arguments" "$ghcr_token" "${STUB_DIR}/curl.args"
+  expect_not_contains "Nexus credential sent to GHCR" "$auth_value" "${STUB_DIR}/curl.stdin"
+
+  # A repository with two path components and no tag gets the tag "latest", and
+  # the token scope names the whole repository.
+  reset_stubs
+  out="$(resolve_step_image "$ghcr_nested_ref" 2>/dev/null)"
+  rc=$?
+  expect_eq "nested rc" 0 "$rc"
+  expect_eq "nested output" "ghcr.io/greymatter-io/ci/builder@${digest_1}" "$out"
+  expect_line "nested token URL" \
+    "https://ghcr.io/token?service=ghcr.io&scope=repository:greymatter-io/ci/builder:pull" \
+    "${STUB_DIR}/curl.1.args"
+  expect_line "nested manifest URL" "https://ghcr.io/v2/greymatter-io/ci/builder/manifests/latest" \
+    "${STUB_DIR}/curl.2.args"
+  expect_line "nested meta-data set" "meta-data set ${ghcr_nested_key} ${digest_1}" \
+    "${STUB_DIR}/buildkite-agent.args"
+
+  # BUILDKITE_PLUGIN_K8S_IMAGE_RESOLVE_TIMEOUT_SEC sets the time limit of every
+  # call.
+  reset_stubs
+  export BUILDKITE_PLUGIN_K8S_IMAGE_RESOLVE_TIMEOUT_SEC=3
+  out="$(resolve_step_image "$ghcr_ref" 2>/dev/null)"
+  expect_eq "custom time limit: output" "ghcr.io/greymatter-io/builder@${digest_1}" "$out"
+  expect_line "custom time limit: kubectl" "3" "${STUB_DIR}/timeout.args"
+  expect_line "custom time limit: token request" "3" "${STUB_DIR}/curl.1.args"
+  expect_line "custom time limit: HEAD request" "3" "${STUB_DIR}/curl.2.args"
+  expect_no_line "custom time limit: no default on token request" "10" "${STUB_DIR}/curl.1.args"
+  ((fails == 0))
+}
+
 test_uses_metadata() {
   setup_stubs
   local out rc
@@ -341,6 +503,27 @@ test_uses_metadata() {
   ((fails == 0))
 }
 
+# A later job reads the digest of a ghcr.io image from build meta-data. It
+# sends no token request and no manifest request.
+test_ghcr_uses_metadata() {
+  setup_stubs
+  local out rc
+  export STUB_EXISTS_EXIT=0
+  export STUB_GET_OUTPUT="$digest_2"
+
+  out="$(resolve_step_image "$ghcr_ref" 2>"${STUB_DIR}/resolve.err")"
+  rc=$?
+  expect_eq "rc" 0 "$rc"
+  expect_eq "output" "ghcr.io/greymatter-io/builder@${digest_2}" "$out"
+  expect_metadata "meta-data" "meta-data exists ${ghcr_key}" "meta-data get ${ghcr_key}"
+  expect_absent "curl calls" "${STUB_DIR}/curl.calls"
+  expect_absent "kubectl calls" "${STUB_DIR}/kubectl.args"
+  expect_absent "timeout calls" "${STUB_DIR}/timeout.args"
+  expect_line "meta-data log line" "Step image ${ghcr_ref} from build meta-data: ${digest_2}" "${STUB_DIR}/resolve.err"
+  expect_eq "warnings" 0 "$(warning_count "${STUB_DIR}/resolve.err")"
+  ((fails == 0))
+}
+
 # expect_fallback <description> <cause> [<ref>] checks that resolve_step_image
 # prints nothing to stdout, returns 1, and prints exactly one warning line to
 # stderr, which is "Warning: step image <ref>: <cause>".
@@ -354,9 +537,10 @@ expect_fallback() {
   expect_eq "$1: warning lines" 1 "$(warning_count "${STUB_DIR}/resolve.err")"
 }
 
-# expect_requests <description> <count> checks the number of manifest requests.
+# expect_requests <description> <count> checks the number of curl calls. Each
+# call is a manifest request or a GHCR token request.
 expect_requests() {
-  expect_eq "$1: manifest requests" "$2" "$(line_count "${STUB_DIR}/curl.calls")"
+  expect_eq "$1: curl calls" "$2" "$(line_count "${STUB_DIR}/curl.calls")"
 }
 
 # expect_metadata <description> <line>... checks that the buildkite-agent stub
@@ -451,7 +635,7 @@ test_fallback_on_error() {
   expect_absent "digest reference: buildkite-agent calls" "${STUB_DIR}/buildkite-agent.args"
 
   reset_stubs
-  expect_fallback "host not on Nexus" "host quay.io is not a Nexus host" "quay.io/greymatter/builder:safelogic"
+  expect_fallback "host not on Nexus" "host quay.io is not a Nexus host or ghcr.io" "quay.io/greymatter/builder:safelogic"
   expect_absent "host not on Nexus: buildkite-agent calls" "${STUB_DIR}/buildkite-agent.args"
   expect_absent "host not on Nexus: kubectl calls" "${STUB_DIR}/kubectl.args"
   expect_requests "host not on Nexus" 0
@@ -472,6 +656,113 @@ test_fallback_on_error() {
   ((fails == 0))
 }
 
+# Each failure in the GHCR path makes resolve_step_image fall back with one
+# warning line that names the cause. No failure stores meta-data.
+test_ghcr_fallback_on_error() {
+  setup_stubs
+  local got exists_line="meta-data exists ${ghcr_key}"
+
+  export STUB_KUBECTL_OUTPUT="$nexus_secret_b64"
+  expect_fallback "no ghcr.io entry" "no credentials for ghcr.io in nexus-agent-pull-secret" "$ghcr_ref"
+  expect_requests "no ghcr.io entry" 0
+  expect_metadata "no ghcr.io entry" "$exists_line"
+
+  reset_stubs
+  export STUB_KUBECTL_EXIT=1
+  expect_fallback "missing pull secret" "kubectl get secret nexus-agent-pull-secret exited 1" "$ghcr_ref"
+  expect_requests "missing pull secret" 0
+  expect_metadata "missing pull secret" "$exists_line"
+
+  reset_stubs
+  export STUB_TOKEN_STATUS=401 STUB_TOKEN_BODY='{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}'
+  expect_fallback "token 401" "GHCR token request returned HTTP 401" "$ghcr_ref"
+  expect_requests "token 401" 1
+  expect_metadata "token 401" "$exists_line"
+
+  reset_stubs
+  export STUB_TOKEN_STATUS=403 STUB_TOKEN_BODY='{"errors":[{"code":"DENIED","message":"denied"}]}'
+  expect_fallback "token 403" "GHCR token request returned HTTP 403" "$ghcr_ref"
+  expect_requests "token 403" 1
+
+  reset_stubs
+  export STUB_TOKEN_CURL_EXIT=28
+  expect_fallback "token timeout" "GHCR token request: curl exited 28" "$ghcr_ref"
+  expect_requests "token timeout" 1
+  expect_metadata "token timeout" "$exists_line"
+  expect_line "token timeout: curl error line" "curl: (28) stub failure" "${STUB_DIR}/resolve.err"
+
+  reset_stubs
+  export STUB_TOKEN_BODY="<html>not json</html>"
+  expect_fallback "token body not JSON" "GHCR token response is not valid JSON" "$ghcr_ref"
+  expect_requests "token body not JSON" 1
+
+  reset_stubs
+  export STUB_TOKEN_BODY='{"expires_in":300}'
+  expect_fallback "no token in body" "GHCR token response has no valid token" "$ghcr_ref"
+  expect_requests "no token in body" 1
+  expect_metadata "no token in body" "$exists_line"
+
+  reset_stubs
+  export STUB_TOKEN_BODY=""
+  expect_fallback "empty token body" "GHCR token response has no valid token" "$ghcr_ref"
+  expect_requests "empty token body" 1
+
+  reset_stubs
+  export STUB_TOKEN_BODY='["not", "an", "object"]'
+  expect_fallback "token body not an object" "GHCR token response has no valid token" "$ghcr_ref"
+  expect_requests "token body not an object" 1
+
+  # A token with a quote would break the curl config line, so the HEAD request
+  # is not sent.
+  reset_stubs
+  export STUB_TOKEN_BODY='{"token":"abc\" -o /tmp/x"}'
+  expect_fallback "token with a quote" "GHCR token response has no valid token" "$ghcr_ref"
+  expect_requests "token with a quote" 1
+
+  reset_stubs
+  export STUB_CURL_RESPONSE="HTTP/2 401\r\nwww-authenticate: Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\",scope=\"repository:greymatter-io/builder:pull\"\r\n\r\n"
+  expect_fallback "manifest 401" "manifest HEAD returned HTTP 401" "$ghcr_ref"
+  expect_requests "manifest 401" 2
+  expect_metadata "manifest 401" "$exists_line"
+
+  reset_stubs
+  export STUB_CURL_RESPONSE="HTTP/2 404\r\ncontent-type: application/json\r\n\r\n"
+  expect_fallback "manifest 404" "manifest HEAD returned HTTP 404" "$ghcr_ref"
+  expect_requests "manifest 404" 2
+
+  reset_stubs
+  export STUB_CURL_RESPONSE="HTTP/2 200\r\ncontent-type: application/vnd.oci.image.index.v1+json\r\n\r\n"
+  expect_fallback "missing digest header" "manifest HEAD response has no valid Docker-Content-Digest" "$ghcr_ref"
+  expect_requests "missing digest header" 2
+  expect_metadata "missing digest header" "$exists_line"
+
+  reset_stubs
+  export STUB_CURL_EXIT=28
+  expect_fallback "manifest timeout" "manifest HEAD: curl exited 28" "$ghcr_ref"
+  expect_requests "manifest timeout" 2
+  expect_line "manifest timeout: curl error line" "curl: (28) stub failure" "${STUB_DIR}/resolve.err"
+
+  # A host with a port is not ghcr.io.
+  reset_stubs
+  expect_fallback "ghcr.io with a port" "host ghcr.io:443 is not a Nexus host or ghcr.io" \
+    "ghcr.io:443/greymatter-io/builder:safelogic"
+  expect_absent "ghcr.io with a port: buildkite-agent calls" "${STUB_DIR}/buildkite-agent.args"
+  expect_requests "ghcr.io with a port" 0
+
+  # apply_step_image_resolution with the real resolve_step_image returns 0
+  # after a failed token request, and the step keeps the tag.
+  reset_stubs
+  export STUB_TOKEN_STATUS=403
+  got="$(apply_case true "$ghcr_ref")"
+  expect_eq "apply after token 403" "${ghcr_ref}|true|0" "$got"
+  expect_line "apply after token 403: cause line" \
+    "Warning: step image ${ghcr_ref}: GHCR token request returned HTTP 403" "${STUB_DIR}/apply.err"
+  expect_line "apply after token 403: summary line" \
+    "Warning: using the tag because step image resolution failed for ${ghcr_ref}" "${STUB_DIR}/apply.err"
+  expect_eq "apply after token 403: stderr lines" 2 "$(line_count "${STUB_DIR}/apply.err")"
+  ((fails == 0))
+}
+
 test_no_credentials_leak() {
   setup_stubs
   local opts
@@ -487,6 +778,23 @@ test_no_credentials_leak() {
   expect_not_contains "pull secret in xtrace" "$secret_b64" "${STUB_DIR}/trace.err"
   expect_not_contains "password in xtrace" "$registry_password" "${STUB_DIR}/trace.err"
   expect_not_contains "auth value in curl arguments" "$auth_value" "${STUB_DIR}/curl.args"
+
+  # For ghcr.io, neither the Basic credential nor the Bearer token reaches the
+  # trace or a curl command line.
+  reset_stubs
+  (
+    set -x
+    resolve_step_image "$ghcr_ref"
+  ) >"${STUB_DIR}/resolve.out" 2>"${STUB_DIR}/trace.err"
+  expect_contains "GHCR: xtrace output" "+ split_image_ref ${ghcr_ref}" "${STUB_DIR}/trace.err"
+  expect_contains "GHCR: resolved output" "@${digest_1}" "${STUB_DIR}/resolve.out"
+  expect_contains "GHCR: credential sent on stdin" "$ghcr_auth_value" "${STUB_DIR}/curl.1.stdin"
+  expect_contains "GHCR: token sent on stdin" "$ghcr_token" "${STUB_DIR}/curl.2.stdin"
+  expect_not_contains "GHCR: auth value in xtrace" "$ghcr_auth_value" "${STUB_DIR}/trace.err"
+  expect_not_contains "GHCR: password in xtrace" "$ghcr_password" "${STUB_DIR}/trace.err"
+  expect_not_contains "GHCR: token in xtrace" "$ghcr_token" "${STUB_DIR}/trace.err"
+  expect_not_contains "GHCR: auth value in curl arguments" "$ghcr_auth_value" "${STUB_DIR}/curl.args"
+  expect_not_contains "GHCR: token in curl arguments" "$ghcr_token" "${STUB_DIR}/curl.args"
 
   # head_manifest_digest turns xtrace and allexport back on in the calling shell.
   reset_stubs
@@ -585,6 +893,31 @@ test_apply_exports() {
   expect_absent "quay.io image: resolve calls" "${STUB_DIR}/resolve.calls"
   expect_eq "quay.io image: stderr lines" 0 "$(line_count "${STUB_DIR}/apply.err")"
 
+  got="$(apply_case true "ghcr.io:443/greymatter-io/builder:safelogic")"
+  expect_eq "ghcr.io with a port" "ghcr.io:443/greymatter-io/builder:safelogic|true|0" "$got"
+  expect_absent "ghcr.io with a port: resolve calls" "${STUB_DIR}/resolve.calls"
+  expect_eq "ghcr.io with a port: stderr lines" 0 "$(line_count "${STUB_DIR}/apply.err")"
+
+  export STUB_RESOLVE_OUTPUT="ghcr.io/greymatter-io/builder@${digest_3}"
+  got="$(apply_case true "$ghcr_ref")"
+  expect_eq "ghcr.io image" "ghcr.io/greymatter-io/builder@${digest_3}|false|0" "$got"
+  expect_line "ghcr.io image: resolve call" "$ghcr_ref" "${STUB_DIR}/resolve.calls"
+  expect_eq "ghcr.io image: stderr lines" 0 "$(line_count "${STUB_DIR}/apply.err")"
+
+  rm -f "${STUB_DIR}/resolve.calls"
+  got="$(apply_case true "${ghcr_ref}@${digest_1}")"
+  expect_eq "ghcr.io digest reference" "${ghcr_ref}@${digest_1}|true|0" "$got"
+  expect_absent "ghcr.io digest reference: resolve calls" "${STUB_DIR}/resolve.calls"
+
+  got="$(apply_case true "$ghcr_ref" "")"
+  expect_eq "ghcr.io empty pull secret" "${ghcr_ref}|true|0" "$got"
+  expect_absent "ghcr.io empty pull secret: resolve calls" "${STUB_DIR}/resolve.calls"
+
+  got="$(apply_case false "$ghcr_ref")"
+  expect_eq "ghcr.io always-pull false" "${ghcr_ref}|false|0" "$got"
+  expect_absent "ghcr.io always-pull false: resolve calls" "${STUB_DIR}/resolve.calls"
+  export STUB_RESOLVE_OUTPUT="$resolved"
+
   got="$(apply_case true "${builder_ref}@${digest_1}")"
   expect_eq "digest reference" "${builder_ref}@${digest_1}|true|0" "$got"
   expect_absent "digest reference: resolve calls" "${STUB_DIR}/resolve.calls"
@@ -622,6 +955,8 @@ report() {
 
 (test_nexus_host)
 report test_nexus_host $?
+(test_ghcr_host)
+report test_ghcr_host $?
 (test_split)
 report test_split $?
 (test_metadata_key)
@@ -630,10 +965,16 @@ report test_metadata_key $?
 report test_parse_manifest_head $?
 (test_resolves_and_stores)
 report test_resolves_and_stores $?
+(test_ghcr_resolves_and_stores)
+report test_ghcr_resolves_and_stores $?
 (test_uses_metadata)
 report test_uses_metadata $?
+(test_ghcr_uses_metadata)
+report test_ghcr_uses_metadata $?
 (test_fallback_on_error)
 report test_fallback_on_error $?
+(test_ghcr_fallback_on_error)
+report test_ghcr_fallback_on_error $?
 (test_no_credentials_leak)
 report test_no_credentials_leak $?
 (test_apply_exports)
