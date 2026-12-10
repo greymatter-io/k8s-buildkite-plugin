@@ -127,15 +127,36 @@ Whether to always pull the latest image before running the command. Sets [imageP
 
 Default: `false`
 
-#### Step images on Nexus
+#### Step images on GHCR
 
-When `always-pull` is `true` and the `image` is on a Nexus host, the plugin runs the image by digest with `imagePullPolicy: IfNotPresent`. A Nexus host is the Nexus registry `download.greymatter.io` or a subdomain of it, with or without a port. A node that already has that digest starts the step without a pull. The plugin does not change an `image` that has a digest or that is on another registry. It also does not change the `image` when `image-pull-secret` is an empty string.
+When `always-pull` is `true` and the `image` is on `ghcr.io`, the plugin runs the image by digest with `imagePullPolicy: IfNotPresent`. The host must be exactly `ghcr.io`, with no port. A node that already has that digest starts the step without a pull. The plugin does not change an `image` that has a digest. It also does not change the `image` when `image-pull-secret` is an empty string.
 
-- In the first job of a build that uses the `image`, the plugin sends one manifest `HEAD` request to the registry. The request uses the credential that the `nexus-agent-pull-secret` secret holds for the image host. The plugin stores the digest in build meta-data and logs `Step image <image> resolved to <digest>`.
-- In later jobs of the build that use the same `image`, the plugin reads the digest from build meta-data. It sends no request to the registry. It logs `Step image <image> from build meta-data: <digest>`. A retried job also reads the digest of its build. All jobs in a build that use the same `image` run the same digest. A push to the tag during the build does not change that digest.
-- The step container gets the image `<host>/<repository>@<digest>` and `imagePullPolicy: IfNotPresent`. The plugin prints that reference in the `+++ Running image:` header. In the job pod environment, `BUILDKITE_PLUGIN_K8S_IMAGE` is that reference and `BUILDKITE_PLUGIN_K8S_ALWAYS_PULL` is `false`.
+The plugin does not resolve an image on any other registry. This includes Nexus (`download.greymatter.io` and its subdomains). The step container runs that image by its tag, and the plugin logs no warning. The step container gets `imagePullPolicy: Always` when `always-pull` is `true`, and `IfNotPresent` when it is `false`.
 
-If the plugin cannot get a digest, it logs one `Warning: step image <image>: <cause>` line. Then it logs `Warning: using the tag because step image resolution failed for <image>`. The step container runs the image by tag with `imagePullPolicy: Always`. The causes include a missing `nexus-agent-pull-secret` secret, a registry response other than `200`, and a build meta-data error. A request that takes longer than the `BUILDKITE_PLUGIN_K8S_IMAGE_RESOLVE_TIMEOUT_SEC` time limit is also a cause.
+The plugin reads the GHCR credential from the `nexus-agent-pull-secret` secret. It reads this secret even when `image-pull-secret` names a different secret. The secret has the type `kubernetes.io/dockerconfigjson`. The plugin uses the `auth` value of the `ghcr.io` entry in `auths`, which is the base64 encoding of `<user>:<token>`. Use a token that can read the package. The plugin does not read the `username` and `password` fields of the entry. An image on `ghcr.io` needs the `ghcr.io` entry, even when the image is public. The `.dockerconfigjson` value has this shape:
+
+```json
+{
+  "auths": {
+    "ghcr.io": {
+      "auth": "BASE64_OF_USER_COLON_TOKEN"
+    }
+  }
+}
+```
+
+- In the first job of a build that uses the `image`, the plugin gets a token from the GHCR token endpoint. It sends one `GET` request to `https://ghcr.io/token?service=ghcr.io&scope=repository:<repository>:pull`. That request sends the credential with Basic authentication. The plugin reads the token from the `token` field of the JSON response.
+- Then the plugin gets the digest with one manifest `HEAD` request. That request sends the token with Bearer authentication, because GHCR does not accept Basic authentication on a manifest request. The plugin stores the digest in build meta-data and logs `Step image <image> resolved to <digest>`.
+- In later jobs of the build that use the same `image`, the plugin reads the digest from build meta-data. It sends no request to GHCR. It logs `Step image <image> from build meta-data: <digest>`. A retried job also reads the digest of its build. All jobs in a build that use the same `image` run the same digest. A push to the tag during the build does not change that digest.
+- The step container gets the image `ghcr.io/<repository>@<digest>` and `imagePullPolicy: IfNotPresent`. The plugin prints that reference in the `+++ Running image:` header. In the job pod environment, `BUILDKITE_PLUGIN_K8S_IMAGE` is that reference and `BUILDKITE_PLUGIN_K8S_ALWAYS_PULL` is `false`.
+
+If the plugin cannot get a digest, it logs one `Warning: step image <image>: <cause>` line. Then it logs `Warning: using the tag because step image resolution failed for <image>`. The step container runs the image by tag with `imagePullPolicy: Always`. The causes include:
+
+- A missing `nexus-agent-pull-secret` secret, or a secret with no `ghcr.io` entry.
+- A token endpoint response other than `200`, or a token response with no valid `token` field.
+- A manifest response other than `200`, or a manifest response with no valid `Docker-Content-Digest` header.
+- A build meta-data error.
+- A request that takes longer than the `BUILDKITE_PLUGIN_K8S_IMAGE_RESOLVE_TIMEOUT_SEC` time limit.
 
 ### ``image-pull-secret`` (optional, string)
 
@@ -568,7 +589,7 @@ env:
 
 ### BUILDKITE_PLUGIN_K8S_IMAGE_RESOLVE_TIMEOUT_SEC
 
-- Configures the time limit for each of the two calls that resolve a Nexus step image: `kubectl get secret` and the manifest `HEAD` request
+- Configures the time limit for each of the three calls that resolve a GHCR step image: `kubectl get secret`, the token request, and the manifest `HEAD` request
 - Default: `10`
 - Unit type: integer seconds
 
