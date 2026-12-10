@@ -518,6 +518,32 @@ Default value: `true`.
 
 If you have TTL controller or https://github.com/lwolf/kube-cleanup-operator running, it is highly recommended to set the value to `false` to reduce load on k8s api servers.
 
+### `record-step-usage` (optional, boolean)
+
+Records the CPU time and the peak memory of the step container in build meta-data.
+Default value: `true`.
+
+The option applies to a step that has a top-level `command`. The plugin then runs the
+command in a POSIX `sh` wrapper, so the step image must have `/bin/sh`. Steps that use
+the plugin `entrypoint` or `command` options do not get the wrapper.
+
+The wrapper runs the command in a child `/bin/sh -c` and waits for it. It forwards
+SIGTERM and SIGINT to the child as SIGTERM. When the child ends, the wrapper reads
+the cgroup v2 files `cpu.stat` (`usage_usec`) and `memory.peak` of the step container.
+It prints one line at the end of the step log, and exits with the exit status of
+the command:
+
+```
+gm-ci-usage v=1 cpu_usec=123456789 mem_peak_bytes=1610612736
+```
+
+A value that the wrapper cannot read is not in the line. After the step container ends,
+the command hook stores the part after `gm-ci-usage ` in the build meta-data key
+`gm-ci-usage:<BUILDKITE_JOB_ID>`. When the hook cannot read the line or set the
+meta-data, it prints a note. The exit status of the job does not change.
+
+Set the option to `false` to run the command with `/bin/sh -c` and no wrapper.
+
 ## Low Level Configuration via Environment Variables
 
 Some of the plugin options can be configured via environment variables as following ([also see Buildkite docs](https://buildkite.com/docs/pipelines/environment-variables#defining-your-own)):

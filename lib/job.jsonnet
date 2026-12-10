@@ -89,6 +89,8 @@ function(jobName, agentEnv={}, stepEnvFile='', patchFunc=identity) patchFunc({
     BUILDKITE_PLUGIN_K8S_WORKDIR: std.join('/', [env.BUILDKITE_BUILD_PATH, buildSubPath]),
     BUILDKITE_PLUGIN_K8S_JOB_TTL_SECONDS_AFTER_FINISHED: '86400',
     BUILDKITE_PLUGIN_K8S_JOB_BACKOFF_LIMIT: '0',
+    // record-step-usage. See stepUsageWrapper below.
+    BUILDKITE_PLUGIN_K8S_RECORD_STEP_USAGE: 'true',
   } + agentEnv,
 
   // The agent writes each variable of the step env file as NAME="value", with the value
@@ -441,8 +443,22 @@ function(jobName, agentEnv={}, stepEnvFile='', patchFunc=identity) patchFunc({
       subPath: 'buildkite-agent',
     }],
 
+  // record-step-usage: with BUILDKITE_COMMAND set, the step container runs
+  // lib/step-usage-wrapper.sh. The wrapper takes the cgroup root, the
+  // /proc cgroup file, and the step command as its positional parameters. `args`
+  // holds the step command in both shapes. The wrapper runs the command in a
+  // child `/bin/sh -c` and prints a gm-ci-usage line that hooks/command stores
+  // in build meta-data. Any value other than false, in any letter case, turns
+  // the wrapper on.
+  local recordStepUsage =
+    std.asciiLower(std.toString(env.BUILDKITE_PLUGIN_K8S_RECORD_STEP_USAGE)) != 'false',
+  local stepUsageWrapper = importstr 'step-usage-wrapper.sh',
+
   local commandArgs =
-    if env.BUILDKITE_COMMAND != '' then {
+    if env.BUILDKITE_COMMAND != '' && recordStepUsage then {
+      command: ['/bin/sh', '-c', stepUsageWrapper, 'gm-ci-usage', '/sys/fs/cgroup', '/proc/self/cgroup'],
+      args: [env.BUILDKITE_COMMAND],
+    } else if env.BUILDKITE_COMMAND != '' then {
       command: ['/bin/sh', '-c'],
       args: [env.BUILDKITE_COMMAND],
     } else {

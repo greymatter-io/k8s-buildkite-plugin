@@ -1,7 +1,7 @@
 #!/bin/bash
 #
-# Tests for the mount-emptydir and automount-service-account-token options in
-# lib/job.jsonnet.
+# Tests for the mount-emptydir, automount-service-account-token, and
+# record-step-usage options in lib/job.jsonnet.
 #
 # Run: bash tests/job_render_test.sh
 #
@@ -176,6 +176,46 @@ test_externalsecret_unchanged() {
   ((fails == 0))
 }
 
+step_command='.containers[] | select(.name == "step") | .command'
+step_args='.containers[] | select(.name == "step") | .args'
+
+test_step_usage_wrapped_by_default() {
+  local want_command
+  want_command="$(jq -cn --rawfile w "${repo_root}/lib/step-usage-wrapper.sh" \
+    '["/bin/sh","-c",$w,"gm-ci-usage","/sys/fs/cgroup","/proc/self/cgroup"]')"
+  expect_eq "command is the wrapper" 'true' \
+    "$(pod_query '{"BUILDKITE_COMMAND": "make test"}' "${step_command} == ${want_command}")"
+  expect_eq "args" '["make test"]' \
+    "$(pod_query '{"BUILDKITE_COMMAND": "make test"}' "$step_args")"
+  ((fails == 0))
+}
+
+test_step_usage_wrapped_when_true() {
+  expect_eq "command prefix" '["/bin/sh","-c"]' \
+    "$(pod_query '{"BUILDKITE_PLUGIN_K8S_RECORD_STEP_USAGE": "true"}' "${step_command}[0:2]")"
+  expect_eq "command length" '6' \
+    "$(pod_query '{"BUILDKITE_PLUGIN_K8S_RECORD_STEP_USAGE": "true"}' "${step_command} | length")"
+  ((fails == 0))
+}
+
+test_step_usage_off() {
+  local opts
+  for value in false FALSE False; do
+    opts="{\"BUILDKITE_COMMAND\": \"make test\", \"BUILDKITE_PLUGIN_K8S_RECORD_STEP_USAGE\": \"${value}\"}"
+    expect_eq "command ($value)" '["/bin/sh","-c"]' "$(pod_query "$opts" "$step_command")"
+    expect_eq "args ($value)" '["make test"]' "$(pod_query "$opts" "$step_args")"
+  done
+  ((fails == 0))
+}
+
+test_step_usage_not_for_entrypoint_command() {
+  local opts='{"BUILDKITE_COMMAND": "", "BUILDKITE_PLUGIN_K8S_ENTRYPOINT_0": "/entry",
+    "BUILDKITE_PLUGIN_K8S_COMMAND_0": "a", "BUILDKITE_PLUGIN_K8S_COMMAND_1": "b"}'
+  expect_eq "command" '["/entry"]' "$(pod_query "$opts" "$step_command")"
+  expect_eq "args" '["a","b"]' "$(pod_query "$opts" "$step_args")"
+  ((fails == 0))
+}
+
 overall=0
 
 # report <name> <exit code> prints PASS or FAIL for a test.
@@ -212,5 +252,13 @@ report test_automount_any_case $?
 report test_automount_invalid $?
 (test_externalsecret_unchanged)
 report test_externalsecret_unchanged $?
+(test_step_usage_wrapped_by_default)
+report test_step_usage_wrapped_by_default $?
+(test_step_usage_wrapped_when_true)
+report test_step_usage_wrapped_when_true $?
+(test_step_usage_off)
+report test_step_usage_off $?
+(test_step_usage_not_for_entrypoint_command)
+report test_step_usage_not_for_entrypoint_command $?
 
 exit "$overall"

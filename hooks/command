@@ -14,6 +14,7 @@ fi
 basedir="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && cd .. && pwd )"
 source "${basedir}/lib/resolve-image.sh"
 source "${basedir}/lib/external-secret-owner.sh"
+source "${basedir}/lib/step-usage.sh"
 
 # Ensure a name is a valid k8s resource name.
 function sanitize() {
@@ -409,6 +410,13 @@ fi
 if [[ -z "$status" ]]; then
   echo "Warning: could not get actual exit code of the job"
   status="42"
+fi
+
+# The step container has ended and the log stream above has completed or timed
+# out. record_step_usage reads the gm-ci-usage line from the step container log
+# and returns 0 on every path.
+if step_usage_enabled; then
+  record_step_usage "$pod_name" || true
 fi
 
 exit "$status"

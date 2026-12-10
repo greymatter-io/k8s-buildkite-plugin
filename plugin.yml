@@ -119,6 +119,9 @@ configuration:
     job-cleanup-after-finished-via-plugin:
       type: boolean
       default: true
+    record-step-usage:
+      type: boolean
+      default: true
   required:
   - image
   additionalProperties: false
