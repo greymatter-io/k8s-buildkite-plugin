@@ -247,28 +247,33 @@ Example: `my-secret:/my/secret`
 ### `mount-emptydir` (optional, string or array)
 
 Mount an [emptyDir](https://kubernetes.io/docs/concepts/storage/volumes/#emptydir) volume at a
-path inside the step container. Each entry is a mount path. Each path gets its own `emptyDir`
-volume with the default settings. The volume is on the disk of the node, and Kubernetes deletes
-it when the job pod is deleted.
+path inside the step container. Each entry is `<path>[:<sizeLimit>[:<name>]]`. Each path gets its
+own `emptyDir` volume. The volume is on the disk of the node, and Kubernetes deletes it when the
+job pod is deleted.
+
+- `<path>` is the mount path in the step container.
+- `<sizeLimit>` is optional. It sets the `sizeLimit` of the volume, for example `12Gi`. The kubelet
+  evicts the pod when the volume holds more than its `sizeLimit`.
+- `<name>` is optional. It sets the volume name. The default name is `emptydir-<index>`.
 
 Use it for data that must not be on the overlay root filesystem of the container. For example,
 container storage for a nested container runtime must be on a volume.
 
-An entry is a path only. To set options of the volume, such as `medium` or `sizeLimit`, use
-[`patch`](#patch-optional-string).
+To set other options of the volume, such as `medium`, use [`patch`](#patch-optional-string).
 
 Each path must be unique across all mounts of the step container. The API server rejects a pod
 with two mounts at the same path.
 
-The plugin names the volume of each entry `emptydir-<index>`. `<index>` is the zero-based position
-of the entry among the non-empty entries. A `patch` that names one of these volumes therefore
+When an entry has no `<name>`, the plugin names its volume `emptydir-<index>`. `<index>` is the
+zero-based position of the entry among the non-empty entries. A `patch` that names one of these volumes therefore
 depends on the order of the list. The plugin applies `patch` after it adds these volumes.
 
 Example:
 ```yaml
 mount-emptydir:
   - /var/lib/containers
-  - /scratch
+  - /scratch:12Gi
+  - /var/lib/containers/storage:128Gi:buildah-store-128gi
 ```
 
 ### `mount-secret` (optional, string or array)
