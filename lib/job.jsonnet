@@ -353,10 +353,11 @@ function(jobName, agentEnv={}, stepEnvFile='', patchFunc=identity) patchFunc({
     ],
   },
 
-  // mount-emptydir: each entry is a mount path in the step container. Each path gets its own
-  // emptyDir volume, named emptydir-<index>. The option is BUILDKITE_PLUGIN_K8S_MOUNT_EMPTYDIR for
-  // a string, or BUILDKITE_PLUGIN_K8S_MOUNT_EMPTYDIR_<digits> for each entry of an array. Other
-  // names with the same prefix are not entries.
+  // mount-emptydir: each entry is <path>[:<sizeLimit>[:<name>]]. <path> is a mount path in the
+  // step container. Each path gets its own emptyDir volume. <sizeLimit> sets the sizeLimit of the
+  // volume. <name> sets the volume name. The default name is emptydir-<index>. The option is
+  // BUILDKITE_PLUGIN_K8S_MOUNT_EMPTYDIR for a string, or BUILDKITE_PLUGIN_K8S_MOUNT_EMPTYDIR_<digits>
+  // for each entry of an array. Other names with the same prefix are not entries.
   local emptyDirPrefix = 'BUILDKITE_PLUGIN_K8S_MOUNT_EMPTYDIR',
   local isEmptyDirVar(f) =
     local suffix = std.substr(f, std.length(emptyDirPrefix) + 1, std.length(f));
@@ -366,7 +367,13 @@ function(jobName, agentEnv={}, stepEnvFile='', patchFunc=identity) patchFunc({
   local emptyDirMount = {
     local cfg =
       std.mapWithIndex(
-        function(i, p) { name: 'emptydir-' + i, path: p },
+        function(i, p)
+          local parts = std.split(p, ':');
+          {
+            path: parts[0],
+            size: if std.length(parts) > 1 && parts[1] != '' then parts[1] else null,
+            name: if std.length(parts) > 2 && parts[2] != '' then parts[2] else 'emptydir-' + i,
+          },
         [
           env[f]
           for f in std.sort(std.objectFields(env), numberSuffix)
@@ -378,7 +385,7 @@ function(jobName, agentEnv={}, stepEnvFile='', patchFunc=identity) patchFunc({
       for c in cfg
     ],
     volume: [
-      { name: c.name, emptyDir: {} }
+      { name: c.name, emptyDir: if c.size == null then {} else { sizeLimit: c.size } }
       for c in cfg
     ],
   },
