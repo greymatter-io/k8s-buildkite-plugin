@@ -144,7 +144,50 @@ test_print_under_errexit() {
   expect_eq "last line" "continued" "${out##*$'\n'}"
 }
 
+test_report_snapshot_keeps_sandbox_time() {
+  local snapshot final got
+  snapshot="$full_pod"
+  final="$(jq '(.status.conditions[] | select(.type == "PodReadyToStartContainers"))
+    |= (.status = "False" | .lastTransitionTime = "2026-12-17T10:30:01Z")' <<<"$full_pod")"
+  got="$(printf '%s\n%s\n' "$snapshot" "$final" | pod_startup_report)"
+  expect_eq "sandbox line" "  sandbox:         3s" "$(sed -n 3p <<<"$got")" \
+    && expect_eq "init line" "  init containers: 17s" "$(sed -n 4p <<<"$got")"
+}
+
+test_report_newest_document_wins() {
+  local snapshot got
+  snapshot="$(jq 'del(.status.containerStatuses) | .spec.nodeName = "old-node"' <<<"$full_pod")"
+  got="$(printf '%s\n%s\n' "$snapshot" "$full_pod" | pod_startup_report)"
+  expect_eq "node line" "Node: aks-builders-12345678-vmss000003" "$(sed -n 1p <<<"$got")" \
+    && expect_eq "step start line" "  step start:      2s" "$(sed -n 5p <<<"$got")"
+}
+
+test_print_uses_snapshot() {
+  local stub="$1" got
+  printf '%s' "$full_pod" >"$stub/pod"
+  save_pod_startup_snapshot pod-1
+  jq '(.status.conditions[] | select(.type == "PodReadyToStartContainers") | .status) = "False"' \
+    <<<"$full_pod" >"$stub/pod"
+  got="$(print_pod_startup pod-1)"
+  expect_eq "sandbox line" "  sandbox:         3s" "$(sed -n 4p <<<"$got")"
+}
+
+test_print_without_snapshot() {
+  local stub="$1" got
+  export STUB_KUBECTL_EXIT=1
+  save_pod_startup_snapshot pod-1
+  expect_eq "snapshot" "" "$pod_startup_snapshot" || return 1
+  export STUB_KUBECTL_EXIT=0
+  printf '%s' "$full_pod" >"$stub/pod"
+  got="$(print_pod_startup pod-1)"
+  expect_eq "wait line" "  wait for node:   600s" "$(sed -n 3p <<<"$got")"
+}
+
 run_test test_report_full test_report_full
+run_test test_report_snapshot_keeps_sandbox_time test_report_snapshot_keeps_sandbox_time
+run_test test_report_newest_document_wins test_report_newest_document_wins
+run_test test_print_uses_snapshot test_print_uses_snapshot
+run_test test_print_without_snapshot test_print_without_snapshot
 run_test test_report_running_step test_report_running_step
 run_test test_report_missing_condition test_report_missing_condition
 run_test test_report_false_condition test_report_false_condition

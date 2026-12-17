@@ -292,6 +292,11 @@ if [[ ! -v "BUILDKITE_PLUGIN_K8S_INIT_IMAGE" || -n "${BUILDKITE_PLUGIN_K8S_INIT_
     tail_logs "$pod_name" "bootstrap" "$bootstrap_container_log_complete_marker_file"
 fi
 
+# The pod sandbox is up until the pod ends. save_pod_startup_snapshot reads the
+# pod now, while the PodReadyToStartContainers condition is True, and returns 0
+# on every path.
+save_pod_startup_snapshot "$pod_name"
+
 echo "+++ :kubernetes: Running image: ${BUILDKITE_PLUGIN_K8S_IMAGE:-}"
 tail_logs "$pod_name" "step" "$step_container_log_complete_marker_file" &
 

@@ -481,7 +481,9 @@ that ran the pod and how long each startup phase took:
 | `init containers` | `PodReadyToStartContainers` | `Initialized` condition (bootstrap checkout) |
 | `step start` | `Initialized` | Start of the `step` container (image pull and start) |
 
-The kubelet sets `PodReadyToStartContainers`. The condition is GA in Kubernetes 1.37. A phase
+The kubelet sets `PodReadyToStartContainers`. The condition is GA in Kubernetes 1.37. The kubelet
+sets it to `False` when the pod ends, so the plugin also reads the pod after the bootstrap init
+container ends and takes the condition time from that read. A phase
 with a missing start or end time shows `n/a`. The times have a resolution of one second. The
 section does not change the exit status of the step.
 
