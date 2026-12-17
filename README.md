@@ -469,6 +469,24 @@ for the agent pods and the pipeline-upload steps those run in place, so a step o
 queue that uses this plugin still gets an amd64 builder. Use [`patch`](#patch-optional-string) to change the
 placement of an individual step.
 
+### Pod startup phases
+
+After the step ends, the plugin prints a `Pod startup` section in the job log. It shows the node
+that ran the pod and how long each startup phase took:
+
+| Phase | From | To |
+|---|---|---|
+| `wait for node` | Pod created | `PodScheduled` condition |
+| `sandbox` | `PodScheduled` | `PodReadyToStartContainers` condition (pod sandbox and network) |
+| `init containers` | `PodReadyToStartContainers` | `Initialized` condition (bootstrap checkout) |
+| `step start` | `Initialized` | Start of the `step` container (image pull and start) |
+
+The kubelet sets `PodReadyToStartContainers`. The condition is GA in Kubernetes 1.37. The kubelet
+sets it to `False` when the pod ends, so the plugin also reads the pod after the bootstrap init
+container ends and takes the condition time from that read. A phase
+with a missing start or end time shows `n/a`. The times have a resolution of one second. The
+section does not change the exit status of the step.
+
 ### `workdir` (optional, string)
 
 Override the working directory to run the command in, inside the container. The default is the build directory where the buildkite bootstrap and git checkout runs.
