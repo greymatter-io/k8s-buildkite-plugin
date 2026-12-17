@@ -55,8 +55,8 @@ print_pod_startup() {
   local pod="$1" pod_json report err_file
   echo "--- :kubernetes: Pod startup"
   err_file="$(mktemp)"
-  if ! pod_json="$(kubectl get pod "$pod" -o json \
-      --request-timeout="${pod_startup_call_timeout_sec}s" 2>"$err_file")"; then
+  if ! pod_json="$(timeout "$pod_startup_call_timeout_sec" \
+      kubectl get pod "$pod" -o json 2>"$err_file")"; then
     echo "Pod startup: cannot read pod ${pod}: $(head -n 1 "$err_file")"
     rm -f "$err_file"
     return 0
