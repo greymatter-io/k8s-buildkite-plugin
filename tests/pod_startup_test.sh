@@ -20,6 +20,7 @@ make_stubs() {
   cat >"$1/kubectl" <<'EOF'
 #!/bin/bash
 cat "$STUB_DIR/pod" 2>/dev/null
+[[ "${STUB_KUBECTL_EXIT:-0}" -ne 0 ]] && echo "error: pods \"$3\" not found" >&2
 exit "${STUB_KUBECTL_EXIT:-0}"
 EOF
   chmod +x "$1/kubectl"
@@ -124,7 +125,7 @@ test_print_kubectl_failure() {
   print_pod_startup pod-1 >"$1/out"
   rc=$?
   expect_eq "status" 0 "$rc" \
-    && expect_eq "note" "Pod startup: cannot read pod pod-1" "$(sed -n 2p "$1/out")"
+    && expect_eq "note" "Pod startup: cannot read pod pod-1: error: pods \"pod-1\" not found" "$(sed -n 2p "$1/out")"
 }
 
 test_print_bad_json() {

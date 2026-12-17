@@ -52,13 +52,16 @@ pod_startup_report() {
 # print_pod_startup POD prints the startup phases of POD. It returns 0 on every
 # path.
 print_pod_startup() {
-  local pod="$1" pod_json report
+  local pod="$1" pod_json report err_file
   echo "--- :kubernetes: Pod startup"
+  err_file="$(mktemp)"
   if ! pod_json="$(kubectl get pod "$pod" -o json \
-      --request-timeout="${pod_startup_call_timeout_sec}s" 2>/dev/null)"; then
-    echo "Pod startup: cannot read pod ${pod}"
+      --request-timeout="${pod_startup_call_timeout_sec}s" 2>"$err_file")"; then
+    echo "Pod startup: cannot read pod ${pod}: $(head -n 1 "$err_file")"
+    rm -f "$err_file"
     return 0
   fi
+  rm -f "$err_file"
   if ! report="$(pod_startup_report <<<"$pod_json" 2>/dev/null)"; then
     echo "Pod startup: cannot read the conditions of pod ${pod}"
     return 0
